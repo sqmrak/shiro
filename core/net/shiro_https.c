@@ -16,6 +16,7 @@
 #include "shiro_bytes.h"
 #include "shiro_clock.h"
 #include "shiro_http.h"
+#include "shiro_hello.h"
 #include "shiro_socket.h"
 
 #define SPLIT_PIECE 6u
@@ -53,7 +54,21 @@ static shiro_status flush(io *c) {
         got = BIO_read(c->wbio, buf, (int)n);
         if (got <= 0) return SHIRO_E_IO;
         n = (size_t)got;
-        if (c->split && n > SPLIT_PIECE) {
+        if (c->split == SHIRO_HELLO_RECORD) {
+            uint8_t records[sizeof(buf) + SHIRO_HELLO_GROWTH];
+            size_t length = 0, cut = 0;
+            c->split = 0;
+            shiro_status status = shiro_hello_split(buf, n, records, sizeof(records), &length, &cut, 0);
+            if (status != SHIRO_OK) return status;
+            int left = time_left(c);
+            if (!left) return SHIRO_E_TIMEOUT;
+            status = shiro_socket_write_all(&c->socket, records, cut, left);
+            if (status != SHIRO_OK) return status;
+            left = time_left(c);
+            if (!left) return SHIRO_E_TIMEOUT;
+            status = shiro_socket_write_all(&c->socket, records + cut, length - cut, left);
+            if (status != SHIRO_OK) return status;
+        } else if (c->split && n > SPLIT_PIECE) {
             size_t piece, pieces = 0;
             c->split = 0;
             while (sent < n) {
@@ -245,7 +260,12 @@ shiro_status shiro_https_post(const shiro_https_request *request, shiro_https_re
         goto fail;
     }
 
+    if (request->post_claim && !__sync_bool_compare_and_swap(request->post_claim, 0, 1)) {
+        status = SHIRO_E_STATE;
+        goto fail;
+    }
     response->stage = "HTTPS request";
+    response->request_started = 1;
     /* the request, header and body in one write */
     {
         size_t total = head_len + request->body_len, sent = 0;

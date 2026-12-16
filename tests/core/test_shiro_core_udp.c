@@ -28,6 +28,8 @@ typedef struct server {
     socklen_t client_len;
     int have_session;
     int initiations;
+    int delay_reply;
+    uint8_t delayed[SHIRO_WG_RESPONSE_LEN];
 } server;
 
 typedef struct watch {
@@ -84,14 +86,22 @@ static long server_step(server *s, int wait_ms, uint8_t *plain, size_t cap) {
     n = recvfrom(s->fd, raw, sizeof(raw), 0, (struct sockaddr *)&s->client, &s->client_len);
     if (n <= 0) return 0;
     if (n == 148 && (shiro_get_u32le(raw) & 0xffu) == 1u) {
+        CHECK_EQ_INT(raw[1], 42);
+        if (s->delay_reply && s->initiations) {
+            CHECK_EQ_INT(sendto(s->fd, s->delayed, sizeof(s->delayed), 0, (struct sockaddr *)&s->client, s->client_len), SHIRO_WG_RESPONSE_LEN);
+            s->delay_reply = 0;
+            return -1;
+        }
         if (responder_answer(&s->r, raw, response, 1, 2) != 0) return 0;
-        sendto(s->fd, response, sizeof(response), 0, (struct sockaddr *)&s->client, s->client_len);
+        if (s->delay_reply) memcpy(s->delayed, response, sizeof(response));
+        else sendto(s->fd, response, sizeof(response), 0, (struct sockaddr *)&s->client, s->client_len);
         memset(&s->session, 0, sizeof(s->session));
         memcpy(s->session.send_key, s->r.send_key, 32);
         memcpy(s->session.recv_key, s->r.recv_key, 32);
         s->session.local_index = s->r.index;
         s->session.remote_index = s->r.peer_index;
         s->session.data_type = 4;
+        s->session.has_reserved = 1;
         s->session.active = 1;
         s->have_session = 1;
         ++s->initiations;
@@ -161,6 +171,8 @@ int main(void) {
     id.endpoint_ip = 0x7f000001u;
     id.ports[0] = s.port;
     id.port_count = 1;
+    id.has_reserved = 1;
+    id.reserved[0] = 42;
 
     pthread_mutex_init(&w.lock, NULL);
     w.state = SHIRO_HANDSHAKING;
@@ -171,6 +183,9 @@ int main(void) {
     CHECK_EQ_INT(shiro_core_start(&core, &id, id.endpoint_ip, id.ports[0], &events), SHIRO_OK);
     if (!core) return 1;
 
+    /* hold the authenticated response until the retry has changed the receiver index */
+    s.delay_reply = 1;
+
     /* no datagram socket before the tunnel is up */
     CHECK_EQ_INT(shiro_core_open_udp(core, &fd), SHIRO_E_STATE);
     CHECK_EQ_INT(fd, -1);
@@ -178,6 +193,7 @@ int main(void) {
     end = shiro_system_clock.monotonic_ms(NULL) + 5000;
     while (watched(&w) != SHIRO_UP && shiro_system_clock.monotonic_ms(NULL) < end) server_step(&s, 20, plain, sizeof(plain));
     CHECK_EQ_INT(watched(&w), SHIRO_UP);
+    CHECK_EQ_INT(s.delay_reply, 0);
 
     CHECK_EQ_INT(shiro_core_open_udp(core, &fd), SHIRO_OK);
     CHECK(fd >= 0);
@@ -287,6 +303,18 @@ int main(void) {
     }
 
     shiro_core_stop(core);
+    /* a listening UDP socket that never replies must release the next endpoint within four seconds */
+    core = NULL;
+    w.state = SHIRO_HANDSHAKING;
+    w.reason = SHIRO_OK;
+    end = shiro_system_clock.monotonic_ms(NULL) + 4000;
+    CHECK_EQ_INT(shiro_core_start(&core, &id, id.endpoint_ip, id.ports[0], &events), SHIRO_OK);
+    if (core) {
+        while (watched(&w) != SHIRO_DOWN && shiro_system_clock.monotonic_ms(NULL) < end) usleep(10000);
+        CHECK_EQ_INT(watched(&w), SHIRO_DOWN);
+        shiro_core_stop(core);
+        CHECK_EQ_INT(w.reason, SHIRO_E_TIMEOUT);
+    }
     close(s.fd);
     pthread_mutex_destroy(&w.lock);
     return test_finish("test_shiro_core_udp");

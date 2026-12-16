@@ -31,7 +31,8 @@ static NSString *const ShiroProxyFile = @"registration.proxy";
 
 /* the registration call of the account. The path carries the version of the API and the header the build of the official client it was taken from,
    so they change together */
-#define REGISTRATION_HOST "api.cloudflareclient.com"
+#define REGISTRATION_BACKUP "api.cloudflareclient.com"
+#define REGISTRATION_HOST "api.devices.cloudflare.com"
 #define REGISTRATION_PORT 443
 #define REGISTRATION_PATH "/v0a4471/reg"
 #define REGISTRATION_VERSION "CF-Client-Version: a-6.38-4471"
@@ -45,6 +46,7 @@ typedef struct {
     uint32_t run;
     uint32_t serial;
     char physical[16];
+    shiro_warp_path path;
 } ShiroContext;
 
 @interface Shiro () {
@@ -62,6 +64,7 @@ typedef struct {
     /* queue only */
     ShiroContext *_context;
     shiro_warp_identity _identity;
+    shiro_warp_retry _retry;
     /* main changes this only while the core queue is idle */
     shiro_proxy _registrationProxy;
     shiro_status _registrationProxyStatus;
@@ -151,6 +154,7 @@ typedef struct {
         success = unlink([self accountPath].fileSystemRepresentation) == 0 || errno == ENOENT;
         if (success) {
             shiro_wipe(&_identity, sizeof(_identity));
+            memset(&_retry, 0, sizeof(_retry));
             _identityLoaded = NO;
         }
     });
@@ -268,6 +272,8 @@ static BOOL ShiroPublishBadge(NSString *badge) {
         return;
     }
     [self newRun];
+    [_lastError release];
+    _lastError = nil;
     [self setState:ShiroStateOff failure:ShiroFailureNone];
     [self enqueue:^{ [self stopCore]; }];
 }
@@ -312,27 +318,55 @@ static BOOL ShiroPublishBadge(NSString *badge) {
 - (void)coreState:(shiro_state)state reason:(shiro_status)reason run:(uint32_t)run serial:(uint32_t)serial {
     if (run != _run || serial != _serial || !_enabled) return;
     if (state == SHIRO_UP) {
-        _attempt = 0;
-        [self setState:ShiroStateUp failure:ShiroFailureNone];
+        [self enqueue:^{
+            if (![self runIsLive:run] || !_context || _context->serial != serial || shiro_core_state(_core) != SHIRO_UP) return;
+            char error[512] = "";
+            NSString *dns = [[NSUserDefaults standardUserDefaults] stringForKey:@"shiro.dns"] ?: @"1.1.1.1";
+            if (shiro_tunnel_activate(&_tunnel, _identity.address, dns.UTF8String, error, sizeof(error)) != 0) {
+                NSString *message = [NSString stringWithUTF8String:error[0] ? error : "cannot activate tunnel"];
+                NSLog(@"shiro: %@", message);
+                [self stopCore];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (run != _run || serial != _serial) return;
+                    [_lastError release];
+                    _lastError = [message copy];
+                    [self failRun:run with:ShiroFailureServer];
+                });
+                return;
+            }
+            _retry.preferred = _context->path;
+            char routes[16384];
+            int n = tun_plan_render(&_tunnel.plan, routes, sizeof(routes));
+            [_stateLock lock];
+            [_routeText release];
+            _routeText = n >= 0 && (size_t)n < sizeof(routes) ? [[NSString alloc] initWithUTF8String:routes] : [@"route list exceeds the buffer" copy];
+            [_stateLock unlock];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (run != _run || serial != _serial || !_enabled) return;
+                _attempt = 0;
+                [self setState:ShiroStateUp failure:ShiroFailureNone];
+            });
+        }];
         return;
     }
     if (state != SHIRO_DOWN) return;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     id reconnect = [defaults objectForKey:@"shiro.auto_reconnect"];
-    if (reconnect && ![reconnect boolValue]) {
-        [self failRun:run with:ShiroFailureServer]; return;
-    }
     BOOL wasUp = _state == ShiroStateUp;
     /* a tunnel that was working starts again from the account's own server; one that never answered goes on to the next server */
     _attempt = wasUp ? 0 : _attempt + 1;
     id failover = [defaults objectForKey:@"shiro.failover"];
     unsigned limit = [defaults objectForKey:@"shiro.reconnect_max_attempts"] ? (unsigned)[defaults integerForKey:@"shiro.reconnect_max_attempts"] : SERVER_ATTEMPTS;
     if (failover && ![failover boolValue]) limit = 1;
-    if (_attempt >= limit) {
+    if ((reconnect && ![reconnect boolValue]) || _attempt >= limit) {
+        if (reason == SHIRO_E_TIMEOUT && !wasUp) {
+            [_lastError release];
+            _lastError = [@"WARP handshake timed out" copy];
+        }
         [self failRun:run with:reason == SHIRO_E_SECURITY ? ShiroFailureKey : ShiroFailureServer];
         return;
     }
-    NSLog(@"shiro: the tunnel went down (%s), next server is %u", shiro_status_name(reason), _attempt);
+    NSLog(@"shiro: the tunnel went down (%s), next attempt=%u", shiro_status_name(reason), _attempt + 1);
     uint32_t next = ++_serial;
     unsigned attempt = _attempt;
     [self setState:ShiroStateConnecting failure:ShiroFailureNone];
@@ -418,6 +452,45 @@ static void ShiroTimestamp(char out[32]) {
 }
 
 /* makes the account on the first start. The trust is the bundled roots alone: the system store of an old iOS lacks today's, and the call carries the key */
+/* the slower handshake can outlive this call, so its body and roots belong to the copied block */
+static shiro_status RegisterOverTLS(shiro_https_request base, NSData *roots, shiro_https_response *response) {
+    NSData *body = [NSData dataWithBytes:base.body length:base.body_len];
+    NSCondition *ready = [[[NSCondition alloc] init] autorelease];
+    __block int claimed = 0;
+    __block unsigned finished = 0;
+    __block shiro_status result = SHIRO_E_IO;
+    __block shiro_https_response selected = {0};
+    for (int split = 0; split < 2; ++split) {
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+            shiro_https_request request = base;
+            request.host = split ? REGISTRATION_BACKUP : REGISTRATION_HOST;
+            request.split_hello = split ? SHIRO_HELLO_RECORD : 0;
+            request.post_claim = &claimed;
+            request.body = body.bytes;
+            request.roots_pem = roots.bytes;
+            shiro_https_response reply;
+            shiro_status status = shiro_https_post(&request, &reply);
+            [ready lock];
+            ++finished;
+            if (reply.request_started || (!selected.request_started && status != SHIRO_E_STATE &&
+                (result == SHIRO_E_IO || result == SHIRO_E_TIMEOUT))) {
+                selected = reply;
+                result = status;
+            }
+            [ready signal];
+            [ready unlock];
+            [pool drain];
+        });
+    }
+    [ready lock];
+    while (!selected.request_started && finished < 2) [ready wait];
+    *response = selected;
+    shiro_status status = result;
+    [ready unlock];
+    return status;
+}
+
 - (shiro_status)registerIdentity {
     _registrationHTTP = 0;
     if (_registrationProxyStatus != SHIRO_OK) return _registrationProxyStatus;
@@ -442,7 +515,6 @@ static void ShiroTimestamp(char out[32]) {
     shiro_https_request request;
     shiro_https_response response;
     memset(&request, 0, sizeof(request));
-    request.host = REGISTRATION_HOST;
     request.port = REGISTRATION_PORT;
     request.path = REGISTRATION_PATH;
     request.headers = headers;
@@ -452,16 +524,19 @@ static void ShiroTimestamp(char out[32]) {
     request.roots_len = roots.length;
     request.timeout_ms = REGISTRATION_TIMEOUT_MS;
     request.proxy = _registrationProxy.type == SHIRO_PROXY_NONE ? NULL : &_registrationProxy;
-    /* a network that reads the SNI of one segment drops the plain hello; the second try writes it in pieces. Only a dead path is worth a second try:
-       a refused certificate or a reply that is not HTTP would come back the same */
-    for (int split = 0; split < (request.proxy ? 1 : 2); ++split) {
-        NSLog(@"shiro: WARP registration attempt %d (%@)", split + 1, request.proxy ? @"proxy TLS" : split ? @"split TLS hello" : @"TLS");
-        request.split_hello = split;
+    static const struct { const char *host; int split; } attempts[] = {
+        {REGISTRATION_HOST, 0}, {REGISTRATION_BACKUP, 0}, {REGISTRATION_BACKUP, 1}};
+    size_t count = request.proxy ? 2 : sizeof(attempts) / sizeof(attempts[0]);
+    for (size_t i = 0; i < count; ++i) {
+        request.host = attempts[i].host;
+        request.split_hello = attempts[i].split;
+        NSLog(@"shiro: WARP registration %s (%@)", request.host, request.proxy ? @"proxy TLS" : !i ? @"TLS + tlsrec" : request.split_hello ? @"split TLS hello" : @"TLS");
         uint64_t started = shiro_system_clock.monotonic_ms(NULL);
-        status = shiro_https_post(&request, &response);
+        /* an explicit registration proxy must carry every attempt */
+        status = !request.proxy && !i ? RegisterOverTLS(request, roots, &response) : shiro_https_post(&request, &response);
         NSLog(@"shiro: registration stage=%s result=%s elapsed=%llu ms HTTP=%d", response.stage ?: "unknown", shiro_status_name(status),
               (unsigned long long)(shiro_system_clock.monotonic_ms(NULL) - started), response.status);
-        if (status == SHIRO_OK || (status != SHIRO_E_IO && status != SHIRO_E_TIMEOUT)) break;
+        if (response.request_started || (status != SHIRO_E_IO && status != SHIRO_E_TIMEOUT)) break;
     }
     _registrationHTTP = response.status;
     if (status != SHIRO_OK) goto done;
@@ -523,9 +598,10 @@ done:
     [self stopCore];
     /* a run that ended while this block waited its turn must not bring a tunnel up */
     if (![self runIsLive:run]) return;
-    uint32_t ip = 0;
-    uint16_t port = 0;
-    shiro_status status = shiro_warp_endpoint(&_identity, attempt, &ip, &port);
+    shiro_warp_path path;
+    shiro_status status = shiro_warp_next_endpoint(&_identity, &_retry, attempt, &path);
+    uint32_t ip = path.ip;
+    uint16_t port = path.port;
     uint32_t networkIP = htonl(ip);
     char endpointText[INET_ADDRSTRLEN] = "";
     inet_ntop(AF_INET, &networkIP, endpointText, sizeof(endpointText));
@@ -533,6 +609,7 @@ done:
     ShiroContext *context = status == SHIRO_OK ? calloc(1, sizeof(*context)) : NULL;
     shiro_core *core = NULL;
     if (context) {
+        context->path = path;
         context->owner = self;
         context->run = run;
         context->serial = serial;
@@ -541,22 +618,16 @@ done:
         shiro_routing routing;
         NSString *direct = [defaults stringForKey:@"shiro.direct"] ?: @"";
         NSString *block = [defaults stringForKey:@"shiro.block"] ?: @"";
-        NSString *dns = [defaults stringForKey:@"shiro.dns"] ?: @"1.1.1.1";
         char error[512] = "";
         if (shiro_routing_parse(direct.UTF8String, block.UTF8String, &routing) != 0) {
             snprintf(error, sizeof(error), "invalid routing rules");
             status = SHIRO_E_ARG;
-        } else if (shiro_tunnel_open(&_tunnel, _identity.address, ip, &routing, dns.UTF8String, error, sizeof(error)) != 0) {
+        } else if (shiro_tunnel_open(&_tunnel, ip, &routing, error, sizeof(error)) != 0) {
             status = SHIRO_E_IO;
         } else {
             snprintf(context->physical, sizeof(context->physical), "%s", _tunnel.plan.physical_ifname);
-            char routes[16384];
-            int n = tun_plan_render(&_tunnel.plan, routes, sizeof(routes));
-            [_stateLock lock];
-            [_routeText release];
-            _routeText = n >= 0 && (size_t)n < sizeof(routes) ? [[NSString alloc] initWithUTF8String:routes] : [@"route list exceeds the buffer" copy];
-            [_stateLock unlock];
-            status = shiro_core_start_packets(&core, &_identity, ip, port, &events, _tunnel.device.fd, &routing);
+            status = shiro_core_start_packets(&core, &_identity, ip, port, &events, _tunnel.device.fd, &routing, context->physical, &context->path.local_port);
+            if (status == SHIRO_OK) NSLog(@"shiro: UDP source verified on %s port=%u", context->physical, (unsigned)context->path.local_port);
         }
         if (error[0]) {
             NSString *message = [NSString stringWithUTF8String:error];
@@ -587,7 +658,15 @@ done:
     pthread_rwlock_wrlock(&_coreLock);
     shiro_core *core = _core;
     _core = NULL;
-    if (core) shiro_core_stop(core);
+    if (core) {
+        if (shiro_core_state(core) == SHIRO_DOWN) {
+            shiro_stats stats;
+            shiro_core_stats(core, &stats);
+            NSLog(@"shiro: UDP sent=%llu received=%llu handshakes=%u", (unsigned long long)stats.bytes_out,
+                  (unsigned long long)stats.bytes_in, stats.handshakes);
+        }
+        shiro_core_stop(core);
+    }
     pthread_rwlock_unlock(&_coreLock);
     free(_context);
     _context = NULL;

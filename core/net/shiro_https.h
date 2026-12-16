@@ -11,6 +11,7 @@
    request carries: the system stores of old iOS releases lack today's roots, and a client that falls back to accepting any certificate would be a way in for
    whoever sits on the path. There is no switch that turns the check off */
 
+#define SHIRO_HELLO_RECORD 2
 #define SHIRO_HTTPS_MAX_RESPONSE (256u * 1024u)
 
 typedef struct shiro_https_request {
@@ -26,10 +27,13 @@ typedef struct shiro_https_request {
     int split_hello;                    /* write the first bytes of the TLS hello in small pieces with a short pause, for a network that reads the SNI of one segment */
     int timeout_ms;                     /* the whole call */
     const shiro_proxy *proxy;           /* NULL for direct access; TLS still authenticates host */
+    /* two verified TLS connections may compete for one registration POST */
+    int *post_claim;
 } shiro_https_request;
 
 typedef struct shiro_https_response {
     int status;
+    int request_started;               /* a lost reply does not mean a POST can be repeated */
     uint8_t *body;                      /* owned, free with shiro_https_response_free */
     size_t body_len;
     const char *stage;      /* static name of the current or failed transport stage */

@@ -179,6 +179,7 @@ static void ShiroBuildTranslations(void) {
     ShiroAddTranslation(@"connected", @"подключено");
     ShiroAddTranslation(@"connecting", @"подключение");
     ShiroAddTranslation(@"connecting...", @"подключение...");
+    ShiroAddTranslation(@"WARP handshake timed out", @"Время ожидания ответа WARP истекло");
     ShiroAddTranslation(@"Connection failed", @"Соединение не установлено");
     ShiroAddTranslation(@"connection failed", @"соединение не установлено");
     ShiroAddTranslation(@"Custom", @"Пользовательские");
@@ -875,6 +876,7 @@ static void ShiroBuildTranslations(void) {
     ShiroAddChineseTranslation(@"Connected", @"已连接");
     ShiroAddChineseTranslation(@"Connecting", @"连接中");
     ShiroAddChineseTranslation(@"Disconnected", @"未连接");
+    ShiroAddChineseTranslation(@"WARP handshake timed out", @"WARP 握手超时");
     ShiroAddChineseTranslation(@"Connection failed", @"连接失败");
     ShiroAddChineseTranslation(@"Checking", @"检查中");
     ShiroAddChineseTranslation(@"Checking server", @"正在检查服务器");

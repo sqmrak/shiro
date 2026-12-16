@@ -83,8 +83,8 @@ int shiro_tunnel_follow_network(shiro_tunnel *tunnel, char *live, size_t cap) {
     return 1;
 }
 
-int shiro_tunnel_open(shiro_tunnel *tunnel, uint32_t address, uint32_t endpoint, const shiro_routing *routing, const char *dns, char *error, size_t cap) {
-    if (!tunnel || !routing || !dns || !error || !cap || !address || !endpoint) return -1;
+int shiro_tunnel_open(shiro_tunnel *tunnel, uint32_t endpoint, const shiro_routing *routing, char *error, size_t cap) {
+    if (!tunnel || !routing || !error || !cap || !endpoint) return -1;
     error[0] = '\0';
     if (tunnel->device.fd >= 0 || tunnel->applied) {
         snprintf(error, cap, "the previous tunnel is still open"); return -1;
@@ -95,10 +95,8 @@ int shiro_tunnel_open(shiro_tunnel *tunnel, uint32_t address, uint32_t endpoint,
     tun_plan_input_t input;
     utun_route_path_t path;
     utun_route_error_t route_error;
-    shiro_interface interface;
-    uint32_t endpoint_be = htonl(endpoint), address_be = htonl(address);
+    uint32_t endpoint_be = htonl(endpoint);
     memset(&input, 0, sizeof(input));
-    memset(&interface, 0, sizeof(interface));
     if (utun_route_system_path((uint8_t *)&endpoint_be, 4, &path, &route_error) != 0) {
         snprintf(error, cap, "%s", route_error.message);
         return -1;
@@ -135,17 +133,28 @@ int shiro_tunnel_open(shiro_tunnel *tunnel, uint32_t address, uint32_t endpoint,
     }
     if (tun_plan_build(&input, &tunnel->plan) != TUN_PLAN_OK) {
         snprintf(error, cap, "cannot build the route plan");
-        goto fail;
+        shiro_tunnel_close(tunnel);
+        return -1;
     }
-    snprintf(interface.ifname, sizeof(interface.ifname), "%s", input.ifname);
+    return 0;
+}
+
+/* the core borrows the utun descriptor, so even on failure the owner must stop it before closing */
+int shiro_tunnel_activate(shiro_tunnel *tunnel, uint32_t address, const char *dns, char *error, size_t cap) {
+    if (!tunnel || !address || !dns || !error || !cap || tunnel->device.fd < 0 || tunnel->applied) return -1;
+    error[0] = '\0';
+    shiro_interface interface;
+    uint32_t address_be = htonl(address);
+    memset(&interface, 0, sizeof(interface));
+    snprintf(interface.ifname, sizeof(interface.ifname), "%s", tunnel->device.ifname);
     inet_ntop(AF_INET, &address_be, interface.ipv4, sizeof(interface.ipv4));
     snprintf(interface.peer4, sizeof(interface.peer4), "%s", interface.ipv4);
     snprintf(interface.ipv6, sizeof(interface.ipv6), "fd00:5348::1");
     interface.has_ipv4 = interface.has_ipv6 = 1;
     interface.mtu = 1280;
     if (shiro_interface_up(&interface) != 0) {
-        snprintf(error, cap, "cannot configure %s (errno %d)", input.ifname, errno);
-        goto fail;
+        snprintf(error, cap, "cannot configure %s (errno %d)", tunnel->device.ifname, errno);
+        return -1;
     }
     utun_route_result_t result;
     if (utun_route_apply_verified(&tunnel->plan, utun_route_system_executor(), &result) != UTUN_ROUTE_OK) {
@@ -154,16 +163,13 @@ int shiro_tunnel_open(shiro_tunnel *tunnel, uint32_t address, uint32_t endpoint,
             fprintf(stderr, "shiro: rollback: %s\n", result.rollback_message);
             if (save_plan(&tunnel->plan) != 0) perror("shiro: save failed rollback");
         }
-        goto fail;
+        return -1;
     }
     tunnel->applied = 1;
     if (save_plan(&tunnel->plan) != 0) {
         snprintf(error, cap, "cannot save the route recovery journal");
-        goto fail;
+        return -1;
     }
-    if (utun_dns_publish(&tunnel->dns, input.ifname, interface.ipv4, interface.peer4, dns, error, cap) != 0) goto fail;
+    if (utun_dns_publish(&tunnel->dns, tunnel->device.ifname, interface.ipv4, interface.peer4, dns, error, cap) != 0) return -1;
     return 0;
-fail:
-    shiro_tunnel_close(tunnel);
-    return -1;
 }

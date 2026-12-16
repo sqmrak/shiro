@@ -236,23 +236,23 @@ static void profile_and_endpoints(void) {
     CHECK_EQ_INT(shiro_warp_wg_config(NULL, &profile, &cfg), SHIRO_E_ARG);
 
     for (i = 0; i < 4; ++i) {
-        CHECK_EQ_INT(shiro_warp_endpoint(&id, (unsigned)i, &ip, &port), SHIRO_OK);
+        CHECK_EQ_INT(shiro_warp_endpoint(&id, i ? (unsigned)i + 1 : 0, &ip, &port), SHIRO_OK);
         CHECK_EQ_INT(ip, id.endpoint_ip);
         CHECK_EQ_INT(port, id.ports[i]);
     }
-    /* later attempts leave the account's endpoint for other WARP addresses, and differ from one another */
-    for (i = 4; i < 40; ++i) {
-        size_t k, known = 0;
+    CHECK_EQ_INT(shiro_warp_endpoint(&id, 1, &ip, &port), SHIRO_OK);
+    CHECK_EQ_INT(ip, 0x08067000u);
+    CHECK_EQ_INT(port, 854);
+    id.endpoint_ip = ip;
+    CHECK_EQ_INT(shiro_warp_endpoint(&id, 1, &ip, &port), SHIRO_OK);
+    CHECK(ip >= 0xa29fc001u && ip <= 0xa29fc0feu);
+    CHECK_EQ_INT(port, 2408);
+    for (i = 5; i < 40; ++i) {
         CHECK_EQ_INT(shiro_warp_endpoint(&id, (unsigned)i, &ip, &port), SHIRO_OK);
-        CHECK(ip != 0);
-        CHECK(port >= 500 && port <= 8886);
-        for (k = 0; k < 3; ++k) {
-            static const uint32_t first_octets[] = {162, 188, 8};
-            if ((ip >> 24) == first_octets[k]) known = 1;
-        }
-        CHECK(known);
-        CHECK((ip & 0xFF) >= 1 && (ip & 0xFF) <= 10);
-        if (i == 4) {
+        CHECK(ip != id.endpoint_ip);
+        CHECK(ip >= 0xa29fc001u && ip <= 0xa29fc0feu);
+        CHECK_EQ_INT(port, 2408);
+        if (i == 5) {
             first_ip = ip;
             first_port = port;
         } else if (ip != first_ip || port != first_port) {
@@ -260,6 +260,56 @@ static void profile_and_endpoints(void) {
         }
     }
     CHECK(different > 20);
+    shiro_warp_retry retry = {0};
+    shiro_warp_path path;
+    uint32_t original_ip = id.endpoint_ip;
+    id.endpoint_ip = 0xa29fc001u;
+    unsigned seen = 0;
+    for (unsigned alt = 0; alt < 6; ++alt) {
+        CHECK_EQ_INT(shiro_warp_next_endpoint(&id, &retry, 1, &path), SHIRO_OK);
+        CHECK(path.ip != id.endpoint_ip);
+        if (path.ip == 0xa29fc002u && path.port == 2408) seen |= 1;
+        if (path.ip == 0xa29fc007u && path.port == 2408) seen |= 2;
+        if (path.ip == 0xa29fc009u && path.port == 2408) seen |= 4;
+    }
+    CHECK_EQ_INT(seen, 7);
+    memset(&retry, 0, sizeof(retry));
+    id.endpoint_ip = original_ip;
+    id.port_count = SHIRO_WARP_MAX_PORTS;
+    for (i = 0; i < id.port_count; ++i) id.ports[i] = (uint16_t)(800 + i);
+    for (unsigned run = 0; run < 6; ++run) {
+        for (unsigned attempt = 0; attempt < 5; ++attempt) {
+            CHECK_EQ_INT(shiro_warp_next_endpoint(&id, &retry, attempt, &path), SHIRO_OK);
+            if (attempt % 2) CHECK(path.ip != id.endpoint_ip);
+            else CHECK_EQ_INT(path.port, 800 + (run * 3 + attempt / 2) % SHIRO_WARP_MAX_PORTS);
+        }
+    }
+    retry.preferred = path;
+    retry.preferred.local_port = 51000;
+    CHECK_EQ_INT(shiro_warp_next_endpoint(&id, &retry, 0, &path), SHIRO_OK);
+    CHECK_EQ_INT(path.port, 801);
+    CHECK_EQ_INT(path.local_port, 51000);
+    CHECK_EQ_INT(shiro_warp_next_endpoint(&id, &retry, 0, &path), SHIRO_OK);
+    CHECK_EQ_INT(path.port, 802);
+    CHECK_EQ_INT(path.local_port, 0);
+    memset(&retry, 0, sizeof(retry));
+    id.endpoint_ip = 0xa29fc002u;
+    CHECK_EQ_INT(shiro_warp_next_endpoint(&id, &retry, 1, &path), SHIRO_OK);
+    CHECK_EQ_INT(path.port, 854);
+    CHECK_EQ_INT(shiro_warp_next_endpoint(&id, &retry, 3, &path), SHIRO_OK);
+    CHECK_EQ_INT(path.port, 859);
+    id.port_count = 0;
+    CHECK_EQ_INT(shiro_warp_endpoint(&id, 0, &ip, &port), SHIRO_OK);
+    CHECK_EQ_INT(ip, id.endpoint_ip);
+    CHECK_EQ_INT(port, 2408);
+    id.port_count = SHIRO_WARP_MAX_PORTS + 1;
+    CHECK_EQ_INT(shiro_warp_endpoint(&id, 2, &ip, &port), SHIRO_E_ARG);
+    CHECK_EQ_INT(ip, 0);
+    CHECK_EQ_INT(port, 0);
+    id.port_count = 1;
+    id.ports[0] = 0;
+    CHECK_EQ_INT(shiro_warp_endpoint(&id, 0, &ip, &port), SHIRO_E_ARG);
+    CHECK_EQ_INT(ip, 0);
     id.endpoint_ip = 0;
     CHECK_EQ_INT(shiro_warp_endpoint(&id, 0, &ip, &port), SHIRO_E_ARG);
 }

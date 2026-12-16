@@ -3,6 +3,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -38,8 +40,11 @@
 #define UDP_PORT_FIRST 49152u
 #define UDP_PORT_COUNT 16384u
 #define LOOP_TICK_MS 20
-#define HANDSHAKE_WAIT_MS 4000u
-#define HANDSHAKE_ATTEMPTS 4u
+/* before the first reply a silent endpoint delays every fallback, while a renewal can use the current keys */
+#define INITIAL_WAIT_MS 1500u
+#define INITIAL_ATTEMPTS 2u
+#define RENEWAL_WAIT_MS 4000u
+#define RENEWAL_ATTEMPTS 4u
 #define LIVENESS_MS 20000u
 #define PREVIOUS_SESSION_MS 15000u
 #define REKEY_RETRY_MS 10000u
@@ -99,6 +104,8 @@ struct shiro_core {
     int packet_fd;
     shiro_routing routing;
     shiro_wg_handshake hs;
+    shiro_wg_handshake initial_hs;
+    uint64_t initial_sent_ms;
     int hs_pending;
     uint64_t hs_sent_ms;
     unsigned hs_attempts;
@@ -178,11 +185,22 @@ static void stack_emit(void *context, const uint8_t *packet, size_t len) {
 static void begin_handshake(shiro_core *e, uint64_t now) {
     struct timeval tv;
     shiro_status status;
+    /* a reply to the first initiation can arrive after the second one has gone out */
+    if (!e->session.active) {
+        if (e->hs_pending) e->initial_hs = e->hs;
+        else e->initial_sent_ms = now;
+    }
     gettimeofday(&tv, NULL);
     status = shiro_wg_handshake_begin(&e->hs, &e->wg, (uint64_t)tv.tv_sec, (uint32_t)tv.tv_usec * 1000u, handshake_emit, e);
     if (status != SHIRO_OK) {
         trace(e, "handshake could not be built (%s)", shiro_status_name(status));
         e->hs_pending = 0;
+        if (!e->session.active) {
+            set_state(e, SHIRO_DOWN, status);
+        } else {
+            e->hs_attempts = 0;
+            e->next_rekey_ms = now + REKEY_RETRY_MS;
+        }
         return;
     }
     e->hs_pending = 1;
@@ -197,6 +215,8 @@ static void on_handshake_done(shiro_core *e, const shiro_wg_session *fresh, uint
         e->previous = e->session;
         e->previous_until = now + PREVIOUS_SESSION_MS;
     }
+    shiro_wg_handshake_clear(&e->initial_hs);
+    shiro_wg_handshake_clear(&e->hs);
     e->session = *fresh;
     e->hs_pending = 0;
     e->hs_attempts = 0;
@@ -209,7 +229,7 @@ static void on_handshake_done(shiro_core *e, const shiro_wg_session *fresh, uint
     if (first) {
         if (e->packet_fd < 0) shiro_tcpip_new(&e->stack, e->identity.address, SHIRO_WARP_MTU, stack_emit, e);
         e->up_since_ms = now;
-        trace(e, "tunnel up after %llu ms", (unsigned long long)(now - e->hs_sent_ms));
+        trace(e, "tunnel up after %llu ms", (unsigned long long)(now - e->initial_sent_ms));
         if (e->packet_fd < 0 && !e->stack) {
             set_state(e, SHIRO_DOWN, SHIRO_E_NOMEM);
             return;
@@ -230,6 +250,8 @@ static void on_datagram(shiro_core *e, const uint8_t *data, size_t len, uint64_t
     if (e->hs_pending) {
         shiro_wg_session fresh;
         status = shiro_wg_handshake_finish(&e->hs, data, len, now, &fresh);
+        if (status == SHIRO_E_MALFORMED && e->initial_hs.pending)
+            status = shiro_wg_handshake_finish(&e->initial_hs, data, len, now, &fresh);
         if (status == SHIRO_OK) {
             on_handshake_done(e, &fresh, now);
             shiro_wg_session_clear(&fresh);
@@ -496,9 +518,11 @@ static void pump_relay(shiro_core *e, relay *r, uint64_t now) {
 }
 
 static void timers(shiro_core *e, uint64_t now) {
+    unsigned wait_ms = e->session.active ? RENEWAL_WAIT_MS : INITIAL_WAIT_MS;
+    unsigned attempts = e->session.active ? RENEWAL_ATTEMPTS : INITIAL_ATTEMPTS;
     if (e->previous.active && now >= e->previous_until) shiro_wg_session_clear(&e->previous);
-    if (e->hs_pending && elapsed_ms(now, e->hs_sent_ms) >= HANDSHAKE_WAIT_MS) {
-        if (e->hs_attempts < HANDSHAKE_ATTEMPTS) {
+    if (e->hs_pending && elapsed_ms(now, e->hs_sent_ms) >= wait_ms) {
+        if (e->hs_attempts < attempts) {
             begin_handshake(e, now);
         } else {
             e->hs_pending = 0;
@@ -564,7 +588,6 @@ static void *run(void *arg) {
     uint8_t datagram[SHIRO_WG_MAX_DATAGRAM + 64];
     uint64_t now = now_ms();
     begin_handshake(e, now);
-    if (!e->hs_pending) set_state(e, SHIRO_DOWN, SHIRO_E_CRYPTO);
     while (!should_stop(e)) {
         size_t nfds = 0, i;
         int rc, burst;
@@ -671,6 +694,7 @@ static void *run(void *arg) {
     shiro_wg_session_clear(&e->session);
     shiro_wg_session_clear(&e->previous);
     shiro_wg_handshake_clear(&e->hs);
+    shiro_wg_handshake_clear(&e->initial_hs);
     return NULL;
 }
 
@@ -689,8 +713,28 @@ static void no_sigpipe(int fd) {
 #endif
 }
 
+/* a route lookup alone does not tell us which source address the connected socket selected */
+static int udp_source_matches(int fd, const char *physical, uint16_t *local_port) {
+    struct sockaddr_in local;
+    socklen_t len = sizeof(local);
+    struct ifaddrs *list = NULL;
+    int match = 0;
+    if (getsockname(fd, (struct sockaddr *)&local, &len) != 0 || len < sizeof(local) || local.sin_family != AF_INET) return 0;
+    if (getifaddrs(&list) != 0) return 0;
+    for (const struct ifaddrs *it = list; it; it = it->ifa_next) {
+        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET || strcmp(it->ifa_name, physical)) continue;
+        if (((const struct sockaddr_in *)it->ifa_addr)->sin_addr.s_addr == local.sin_addr.s_addr) {
+            match = 1;
+            break;
+        }
+    }
+    freeifaddrs(list);
+    if (match && local_port) *local_port = ntohs(local.sin_port);
+    return match;
+}
+
 static shiro_status core_start(shiro_core **out, const shiro_warp_identity *identity, uint32_t endpoint_ip, uint16_t endpoint_port,
-                                          const shiro_events *events, int packet_fd, const shiro_routing *routing) {
+                                          const shiro_events *events, int packet_fd, const shiro_routing *routing, const char *physical, uint16_t *local_port) {
     shiro_core *e;
     struct sockaddr_in server;
     pthread_attr_t attr;
@@ -735,8 +779,30 @@ static shiro_status core_start(shiro_core **out, const shiro_warp_identity *iden
     server.sin_addr.s_addr = htonl(endpoint_ip);
 #ifdef __APPLE__
     server.sin_len = sizeof(server);
+#ifdef IP_BOUND_IF
+    if (physical) {
+        unsigned index = if_nametoindex(physical);
+        if (!index) goto fail_udp;
+        if (setsockopt(e->udp, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index)) != 0) {
+            int error = errno;
+            fprintf(stderr, "shiro: UDP interface %s bind failed (errno %d)\n", physical, error);
+            if (error != ENOPROTOOPT && error != EINVAL) goto fail_udp;
+        }
+    }
 #endif
+#endif
+    if (local_port && *local_port) {
+        struct sockaddr_in local = server;
+        local.sin_addr.s_addr = htonl(INADDR_ANY);
+        local.sin_port = htons(*local_port);
+        /* a different socket may have claimed the port since disconnect */
+        if (bind(e->udp, (struct sockaddr *)&local, sizeof(local)) != 0 && errno != EADDRINUSE) goto fail_udp;
+    }
     if (connect(e->udp, (struct sockaddr *)&server, sizeof(server)) != 0) goto fail_udp;
+    if (physical && !udp_source_matches(e->udp, physical, local_port)) {
+        fprintf(stderr, "shiro: UDP source does not match %s\n", physical);
+        goto fail_udp;
+    }
     e->state = SHIRO_HANDSHAKING;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, THREAD_STACK);
@@ -896,11 +962,11 @@ shiro_status shiro_core_open_udp(shiro_core *e, int *fd) {
 }
 
 shiro_status shiro_core_start(shiro_core **out, const shiro_warp_identity *identity, uint32_t ip, uint16_t port, const shiro_events *events) {
-    return core_start(out, identity, ip, port, events, -1, NULL);
+    return core_start(out, identity, ip, port, events, -1, NULL, NULL, NULL);
 }
 
 shiro_status shiro_core_start_packets(shiro_core **out, const shiro_warp_identity *identity, uint32_t ip, uint16_t port,
-                                      const shiro_events *events, int packet_fd, const shiro_routing *routing) {
+                                      const shiro_events *events, int packet_fd, const shiro_routing *routing, const char *physical, uint16_t *local_port) {
     if (packet_fd < 0 || !routing) return SHIRO_E_ARG;
-    return core_start(out, identity, ip, port, events, packet_fd, routing);
+    return core_start(out, identity, ip, port, events, packet_fd, routing, physical, local_port);
 }

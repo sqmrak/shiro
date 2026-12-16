@@ -28,6 +28,7 @@ typedef struct server {
     socklen_t client_len;
     int have_session;
     int initiations;
+    int drop_first;
 } server;
 
 typedef struct watch {
@@ -84,6 +85,10 @@ TEST_UNUSED static long server_step(server *s, int wait_ms, uint8_t *plain, size
     n = recvfrom(s->fd, raw, sizeof(raw), 0, (struct sockaddr *)&s->client, &s->client_len);
     if (n <= 0) return 0;
     if (n == 148 && (shiro_get_u32le(raw) & 0xffu) == 1u) {
+        if (s->drop_first) {
+            s->drop_first = 0;
+            return 0;
+        }
         if (responder_answer(&s->r, raw, response, 1, 2) != 0) return 0;
         sendto(s->fd, response, sizeof(response), 0, (struct sockaddr *)&s->client, s->client_len);
         memset(&s->session, 0, sizeof(s->session));
@@ -151,9 +156,24 @@ int main(void) {
     CHECK_EQ_INT(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair), 0);
     nonblocking(pair[0]); nonblocking(pair[1]);
     CHECK_EQ_INT(shiro_routing_parse("", "203.0.113.0/24", &rules), 0);
-    CHECK_EQ_INT(shiro_core_start_packets(&core, &identity, identity.endpoint_ip, s.port, &events, pair[0], &rules), SHIRO_OK);
+    CHECK_EQ_INT(shiro_core_start_packets(&core, &identity, identity.endpoint_ip, s.port, &events, pair[0], &rules, "missing0", NULL), SHIRO_E_IO);
+    CHECK(core == NULL);
+#ifdef __APPLE__
+    const char *loopback = "lo0";
+#else
+    const char *loopback = "lo";
+#endif
+    uint16_t local_port = s.port;
+    CHECK_EQ_INT(shiro_core_start_packets(&core, &identity, identity.endpoint_ip, s.port, &events, pair[0], &rules, loopback, &local_port), SHIRO_OK);
+    CHECK(local_port != 0 && local_port != s.port);
     if (!core) return 1;
+    /* a lost initiation must not announce the tunnel before the retry authenticates */
+    s.drop_first = 1;
     uint64_t end = shiro_system_clock.monotonic_ms(NULL) + 3000;
+    while (s.drop_first && shiro_system_clock.monotonic_ms(NULL) < end) server_step(&s, 20, plain, sizeof(plain));
+    CHECK_EQ_INT(s.drop_first, 0);
+    CHECK_EQ_INT(watched(&w), SHIRO_HANDSHAKING);
+    CHECK_EQ_INT(shiro_core_state(core), SHIRO_HANDSHAKING);
     while (watched(&w) != SHIRO_UP && shiro_system_clock.monotonic_ms(NULL) < end) server_step(&s, 20, plain, sizeof(plain));
     CHECK_EQ_INT(watched(&w), SHIRO_UP);
     memset(frame, 0, 4); frame[3] = AF_INET;
@@ -181,6 +201,10 @@ int main(void) {
     CHECK(!server_expect_udp(&s, 200, &datagram, plain, sizeof(plain)));
     shiro_core_stop(core);
     CHECK(fcntl(pair[0], F_GETFD) >= 0);
+    uint16_t previous = local_port;
+    CHECK_EQ_INT(shiro_core_start_packets(&core, &identity, identity.endpoint_ip, s.port, &events, pair[0], &rules, loopback, &local_port), SHIRO_OK);
+    CHECK_EQ_INT(local_port, previous);
+    shiro_core_stop(core);
     close(pair[0]); close(pair[1]); close(s.fd); pthread_mutex_destroy(&w.lock);
     return test_finish("shiro_core_packets");
 }

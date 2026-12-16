@@ -60,7 +60,7 @@ shiro_status shiro_core_open_udp(shiro_core *core, int *fd);
 shiro_state shiro_core_state(shiro_core *core);
 void shiro_core_stats(shiro_core *core, shiro_stats *stats);
 
-/* packet_fd is a borrowed nonblocking utun descriptor, valid until stop returns */
+/* packet_fd is borrowed until stop returns, local_port requests a previous binding and receives the actual port */
 shiro_status shiro_core_start_packets(shiro_core **out, const shiro_warp_identity *identity, uint32_t ip, uint16_t port,
-                                      const shiro_events *events, int packet_fd, const shiro_routing *routing);
+                                      const shiro_events *events, int packet_fd, const shiro_routing *routing, const char *physical, uint16_t *local_port);
 #endif

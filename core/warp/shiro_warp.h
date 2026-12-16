@@ -58,8 +58,22 @@ typedef struct shiro_warp_profile {
    (an INVITE and a 100 Trying) before the initiation. The signature texts live in profile, which has to outlive the handshake call */
 shiro_status shiro_warp_wg_config(const shiro_warp_identity *identity, shiro_warp_profile *profile, shiro_wg_config *out);
 
-/* the server for an attempt: the first ones are the endpoint the account came with on each of its ports, the later ones are other WARP addresses
-   and ports drawn at random. Never fails for a valid identity */
+typedef struct shiro_warp_path {
+    uint32_t ip;
+    uint16_t port;
+    uint16_t local_port;
+} shiro_warp_path;
+
+typedef struct shiro_warp_retry {
+    size_t cursor;
+    shiro_warp_path preferred;
+    unsigned account_attempts;
+    unsigned alternate;
+} shiro_warp_retry;
+
+shiro_status shiro_warp_next_endpoint(const shiro_warp_identity *identity, shiro_warp_retry *retry, unsigned attempt, shiro_warp_path *path);
+
+/* try another WARP subnet before the remaining account ports */
 shiro_status shiro_warp_endpoint(const shiro_warp_identity *identity, unsigned attempt, uint32_t *ip, uint16_t *port);
 
 #endif
