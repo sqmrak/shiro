@@ -117,13 +117,13 @@ stamp = "build/stamps/test"
 needs = ["test", "inspect"]
 run = [["bash", "scripts/package.sh"]]
 inputs = ["packaging/**/*", "status/shirostatus.plist", "scripts/verify_package.py", "scripts/verify_macho.py", "build/ios/Shiro.app/*", "build/ios/shirod", "build/ios/shirostatus*.dylib"]
-outputs = ["${SHIRO_PACKAGE_OUTPUT:-build/shiro-v${field:packaging/DEBIAN/control:Version}.deb}"]
+outputs = ["${SHIRO_PACKAGE_OUTPUT:-build/Shiro-v${field:packaging/DEBIAN/control:Version}.deb}"]
 
 [step.unsigned]
 needs = ["test", "inspect"]
 run = [["bash", "scripts/package.sh", "--unsigned"]]
 inputs = ["packaging/**/*", "status/shirostatus.plist", "scripts/verify_package.py", "scripts/verify_macho.py", "build/ios/Shiro.app/*", "build/ios/shirod", "build/ios/shirostatus*.dylib"]
-outputs = ["${SHIRO_PACKAGE_OUTPUT:-build/shiro-v${field:packaging/DEBIAN/control:Version}-unsigned.deb}"]
+outputs = ["${SHIRO_PACKAGE_OUTPUT:-build/Shiro-v${field:packaging/DEBIAN/control:Version}-unsigned.deb}"]
 
 [step.ipa]
 needs = ["app-bundle"]
